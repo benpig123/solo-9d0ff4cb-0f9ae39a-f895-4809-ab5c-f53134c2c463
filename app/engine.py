@@ -16,6 +16,12 @@ State machine (all mutations under one lock, in-memory, single-process server):
 * The step gradient is available only when every sample is credited; it is the
   sample-count-weighted average of the per-batch averages, i.e. each sample
   contributes equal weight.
+
+Quota accounting is incremental (see ``Step.process_outstanding`` and
+``Step.sample_open_batches``): quota reads are O(1) per process, credit fans
+the release out only over the open batches actually carrying the sample, and
+returning a batch releases only the shares it still occupies.  The full-scan
+``Step.recompute_outstanding`` is retained as the audit/benchmark reference.
 """
 
 from __future__ import annotations
@@ -67,6 +73,21 @@ class Step:
     gradient_dim: int | None = None
     next_batch_id: int = 1
     next_event_seq: int = 1
+    # Incremental quota accounting.
+    #
+    # ``process_outstanding[p]`` is the number of uncredited sample-occurrences
+    # held by process ``p``'s *open* batches.  A sample that appears in k of
+    # p's open batches contributes k shares (overlapping in-flight batches are
+    # counted per occurrence, never deduplicated).
+    #
+    # ``sample_open_batches[s]`` maps a still-uncredited sample id to the set
+    # of open batch ids whose ``sample_ids`` contain it.  The key is dropped
+    # as soon as the sample is credited, so a credit fans out only over the
+    # batches that actually still carry it.  Quota reads are O(1); the cost of
+    # a credit/return is proportional to the overlap fan-out it must update,
+    # never to the total number of batches in the step.
+    process_outstanding: dict[str, int] = field(default_factory=dict)
+    sample_open_batches: dict[str, set[int]] = field(default_factory=dict)
 
     # -- helpers ------------------------------------------------------------
     def event(self, kind: str, **fields: Any) -> None:
@@ -101,17 +122,93 @@ class Step:
 
     def capacity_view(self, process_id: str) -> dict[str, Any]:
         maximum = self.capacities[process_id]
-        outstanding = sum(
-            len(self.missing(batch.sample_ids))
-            for batch in self.batches.values()
-            if batch.process_id == process_id and batch.status == "open"
-        )
+        # Maintained incrementally: no scan of this process's in-flight batches
+        # and no scan of other processes' or ended batches.
+        outstanding = self.process_outstanding.get(process_id, 0)
         return {
             "process_id": process_id,
             "max_samples": maximum,
             "outstanding_uncredited": outstanding,
             "remaining_capacity": max(0, maximum - outstanding),
         }
+
+    def recompute_outstanding(self, process_id: str) -> int:
+        """Audit reference: the original full-scan definition of outstanding.
+
+        Iterates every batch of the step and recounts the uncredited samples
+        of each open batch owned by ``process_id``.  Kept for consistency
+        checks and the before/after accounting benchmark.
+        """
+        return sum(
+            len(self.missing(batch.sample_ids))
+            for batch in self.batches.values()
+            if batch.process_id == process_id and batch.status == "open"
+        )
+
+    def remember_open_batch(self, batch: Batch) -> None:
+        """Account for a freshly created open batch.
+
+        Every sample of a newly registered/assisted batch is uncredited at
+        creation (the claim/assist paths reject credited samples), so the
+        batch contributes exactly ``len(batch.sample_ids)`` new shares and
+        joins the per-sample open-batch index.
+        """
+        self.process_outstanding[batch.process_id] = (
+            self.process_outstanding.get(batch.process_id, 0)
+            + len(batch.sample_ids)
+        )
+        for sample in batch.sample_ids:
+            self.sample_open_batches.setdefault(sample, set()).add(batch.batch_id)
+
+    def release_returned_batch(self, batch: Batch) -> None:
+        """Transition ``batch`` open -> returned and release its quota shares.
+
+        Samples already credited by another batch already had this batch's
+        share removed from the owner's counter during the credit fan-out
+        (their index entry was dropped at credit time).  Only the batch's
+        still-uncredited samples still occupy quota here, and those shares
+        are released now -- exactly "the quota the returned batch still
+        occupied".
+        """
+        released = 0
+        for sample in batch.sample_ids:
+            if sample in self.credited:
+                continue
+            members = self.sample_open_batches.get(sample)
+            if members is not None:
+                members.discard(batch.batch_id)
+                if not members:
+                    del self.sample_open_batches[sample]
+            released += 1
+        if released:
+            self.process_outstanding[batch.process_id] = (
+                self.process_outstanding.get(batch.process_id, 0) - released
+            )
+
+    def credit_samples(self, batch: Batch, average_gradient: list[float]) -> None:
+        """Credit a non-overlapping report's whole batch and fan out releases.
+
+        For each newly credited sample, release one share for *every* open
+        batch carrying it (the reporting batch itself included).  Owners of
+        overlapping in-flight batches therefore see their outstanding and
+        remaining capacity update immediately, without waiting for their own
+        batches to report.
+        """
+        for sample in batch.sample_ids:
+            members = self.sample_open_batches.pop(sample, set())
+            for other_id in members:
+                other = self.batches.get(other_id)
+                if other is None or other.status != "open":
+                    # Defensive: the index invariant only ever holds open
+                    # batches, but never let a stale entry corrupt counters.
+                    continue
+                self.process_outstanding[other.process_id] = (
+                    self.process_outstanding.get(other.process_id, 0) - 1
+                )
+            self.credited[sample] = {
+                "batch_id": batch.batch_id,
+                "value": list(average_gradient),
+            }
 
     def view(self) -> dict[str, Any]:
         return {
@@ -202,6 +299,18 @@ class StepStore:
             )
             return step.capacity_view(process_id)
 
+    def get_capacity(self, step_id: str, process_id: str) -> dict[str, Any]:
+        """O(1) quota read for an idle process that only wants its allowance."""
+        with self._lock:
+            step = self._step(step_id)
+            if process_id not in step.capacities:
+                raise DrillError(
+                    409,
+                    "capacity_required",
+                    f"进程 {process_id!r} 尚未报出接单上限",
+                )
+            return step.capacity_view(process_id)
+
     # -- claiming -----------------------------------------------------------
     def claim_batch(
         self, step_id: str, batch_id: int, process_id: str, sample_ids: list[str]
@@ -226,6 +335,7 @@ class StepStore:
             )
             step.batches[batch_id] = batch
             step.next_batch_id = max(step.next_batch_id, batch_id + 1)
+            step.remember_open_batch(batch)
             step.event(
                 "batch_claimed",
                 batch_id=batch_id,
@@ -298,6 +408,7 @@ class StepStore:
                 source_batch_id=source_batch_id,
             )
             step.batches[batch_id] = batch
+            step.remember_open_batch(batch)
             step.event(
                 "assist_assigned",
                 batch_id=batch_id,
@@ -357,6 +468,10 @@ class StepStore:
                 }
                 batch.status = "returned"
                 batch.rejection = rejection
+                # Release the shares this batch still holds (its not-yet
+                # credited samples); overlap shares were already released by
+                # the earlier credit fan-out.
+                step.release_returned_batch(batch)
                 step.event(
                     "report_returned",
                     batch_id=batch_id,
@@ -380,12 +495,11 @@ class StepStore:
                     f"{step.gradient_dim} 不一致",
                     expected_dim=step.gradient_dim,
                 )
-            # No overlap: credit the whole batch at once.
-            for sample in batch.sample_ids:
-                step.credited[sample] = {
-                    "batch_id": batch_id,
-                    "value": list(average_gradient),
-                }
+            # No overlap: credit the whole batch at once.  credit_samples also
+            # fans the quota release out to every other open batch carrying
+            # these samples, so related processes' remaining quota updates
+            # immediately even though their own batches have not reported.
+            step.credit_samples(batch, average_gradient)
             step.gradient_dim = len(average_gradient)
             batch.status = "credited"
             batch.average_gradient = list(average_gradient)

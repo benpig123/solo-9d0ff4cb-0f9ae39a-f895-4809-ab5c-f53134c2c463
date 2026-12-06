@@ -35,12 +35,59 @@ docker compose up --build
 | POST | `/steps` | 登记当步样本编号 |
 | GET | `/steps` | 列出已登记的步 |
 | GET | `/steps/{step_id}` | 样本、批次、接单上限、缺失样本 |
-| POST | `/steps/{step_id}/capacity` | 空闲进程报接单上限 |
+| POST | `/steps/{step_id}/capacity` | 空闲进程报接单上限（登记/覆盖） |
+| GET | `/steps/{step_id}/capacity/{process_id}` | 只读查询某进程额度余量（增量 O(1)，不翻批次） |
 | POST | `/steps/{step_id}/batches/claim` | 登记进程已领批次（显式批号） |
 | POST | `/steps/{step_id}/assist` | 空闲进程从慢批领样本补算，生成新批 |
 | POST | `/steps/{step_id}/batches/{batch_id}/report` | 按批号回报批内平均梯度 |
 | GET | `/steps/{step_id}/gradient` | 收齐后返回样本等权梯度 |
 | GET | `/steps/{step_id}/events` | 事件流水（审计两种回报顺序） |
+
+## 额度核算与性能
+
+额度余量不再靠每次翻完当步全部批次重算，而是由引擎增量维护两份状态（均在同一把
+线程锁内更新）：
+
+- `process_outstanding[process_id]`：该进程所有 `open` 批中**未入账样本出现次数**之和。
+  同一个未入账样本出现在 k 个在途批里就计 k 份额度（按批计数，不去重）。
+- `sample_open_batches[sample_id]`：仍未入账样本 → 携带它的 open 批号集合；
+  样本入账后键即删除，入账 fan-out 只遍历真正还携带该样本的在途批。
+
+由此保证：
+
+- **额度查询 O(1)**：`GET /steps/{step_id}/capacity/{process_id}` 与
+  `POST /capacity` 的响应、`assist` 的余量判断都只读计数器；工作量不随其他进程的
+  批次、已结束（credited/returned）批次增多而增长，也不逐批重数本进程在途批。
+- **入账即时联动**：任一批整批入账时，对每个新入账样本，给索引中每个在途批所属
+  进程的占用减 1——相关进程即使自己的批尚未回报，查到的余量和可领数量也立即更新。
+- **整批退回释放**：退回时只释放该批仍未入账样本对应的份额；其中已被其他批入账的
+  重叠份额在那次入账 fan-out 时已经释放，不会重复扣减。
+- **竞态只发一批**：`assist` 在同一把锁内完成“查余量 → 校验 → 建批 → 记账”，
+  两笔补算竞争同一份余量时只有一笔建批成功（其余 409）；任何校验失败都发生在
+  记账之前，不扣额度。
+
+### 批次积压前后的核算开销对比
+
+`scripts/bench_quota.py` 用 git HEAD 的旧引擎（全量扫描）与当前增量引擎跑同一批
+场景（本机 Python 3.11，结果存档于 `scripts/benchmark_results.txt`）：
+
+| 其他/已结束批数 K | 旧额度查询 | 新额度查询 | 加速比 |
+| ---: | ---: | ---: | ---: |
+| 0 | 344 µs | 0.60 µs | 578× |
+| 1,000 | 544 µs | 1.02 µs | 532× |
+| 5,000 | 1.52 ms | 1.02 µs | 1,496× |
+| 20,000 | 4.25 ms | 1.01 µs | 4,194× |
+
+补算端到端（目标进程自身在途批 T，每次 `assist(count=1)`）：
+
+| T | 旧实现 | 新实现 | 加速比 |
+| ---: | ---: | ---: | ---: |
+| 0 | 186 µs | 24 µs | 7.8× |
+| 1,000 | 2.06 ms | 24 µs | 86× |
+| 5,000 | 9.39 ms | 24 µs | 392× |
+
+每次对比都校验新旧两种核算给出的 `outstanding_uncredited` / `remaining_capacity`
+完全一致。
 
 ## 本地测试
 
@@ -49,7 +96,22 @@ python -m pip install -r requirements.txt pytest httpx
 PYTHONPATH=. python -m pytest -q
 ```
 
-`tests/test_drill.py` 覆盖两条回报顺序、整批退回不部分入账、退回后重领、接单上限、重复批号/越界样本、事件流水。
+- `tests/test_drill.py`：原有 6 条端到端用例，覆盖两条回报顺序、整批退回不部分
+  入账、退回后重领、接单上限、重复批号/越界样本、事件流水。
+- `tests/test_quota_accounting.py`：新增 8 条用例，覆盖同一样本多在途批计多份额、
+  跨进程入账即时更新、整批退回释放剩余额度、未知额度进程 409、两组线程并发抢同一
+  余量只发一批、400 步随机操作后增量计数器与全量重算逐拍一致、大积压下查询耗时上界。
+
+基准与线上联调脚本（需要先启动服务，或直接用 Compose）：
+
+```bash
+PYTHONPATH=. python scripts/bench_quota.py            # 新旧核算开销对比
+uvicorn app.main:app --host 127.0.0.1 --port 8000 &  # 或 docker compose up --build
+PYTHONPATH=. python scripts/live_check.py             # 21 项 HTTP 跨进程/并发核对
+```
+
+`scripts/live_check.py` 会真实访问 `/docs`、OpenAPI 与全部额度/补算/回报链路，
+包含 24 线程并发补算竞争。
 
 ## 状态与边界
 

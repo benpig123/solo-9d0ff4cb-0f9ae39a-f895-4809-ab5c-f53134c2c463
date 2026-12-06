@@ -36,10 +36,21 @@ DESCRIPTION = """
 
 1. `POST /steps` 登记当步全部样本编号（以及已领批次的登记入口）。
 2. 各进程用 `POST /steps/{step_id}/batches/claim` 登记自己领到的批。
-3. 空闲进程用 `POST /steps/{step_id}/capacity` 报出**接单上限**（未入账样本总数上限）。
+3. 各进程用 `POST /steps/{step_id}/capacity` 报出**接单上限**（未入账样本总数上限）；
+   只想查余量时用只读的 `GET /steps/{step_id}/capacity/{process_id}`，
+   余量由增量计数器维护，不翻全步批次。
 4. 空闲进程用 `POST /steps/{step_id}/assist` 从慢批领一部分样本补算；
    **原批仍可回报**。补算批与原批样本可以重叠。
 5. 进程用 `POST /steps/{step_id}/batches/{batch_id}/report` 按批号报批内平均梯度。
+
+### 额度核算规则（增量维护）
+
+- 某进程的 `outstanding_uncredited` = 其所有 **open** 批中未入账样本出现次数之和：
+  同一个未入账样本在 k 个在途批里出现，就占 k 份额度（按批计数，不去重）。
+- 任一批把样本入账后，所有仍携带这些样本的在途批所属进程的余量**立即**更新，
+  无需等各自的批回报；整批退回时释放该批仍占用（仍未入账）的额度。
+- 补算领批在同一把锁内完成“查余量 → 校验 → 建批 → 记账”，两笔补算竞争同一份
+  余量时只有一笔能建批；任何领单失败都不扣额度。
 
 ### 入账与退回规则
 
@@ -113,6 +124,24 @@ def get_step(step_id: str) -> dict[str, Any]:
 def register_capacity(step_id: str, body: CapacityRequest) -> dict[str, Any]:
     """登记某进程可承接的未入账样本总数上限；可重复登记覆盖旧值。"""
     return store.register_capacity(step_id, body.process_id, body.max_samples)
+
+
+@app.get(
+    "/steps/{step_id}/capacity/{process_id}",
+    response_model=CapacityView,
+    tags=["进程"],
+    summary="查询进程额度余量（增量核算，O(1)，不翻批次）",
+)
+def get_capacity(step_id: str, process_id: str) -> dict[str, Any]:
+    """空闲进程只查“还能领多少”时使用的只读额度接口。
+
+    返回字段与 `POST /steps/{step_id}/capacity` 完全一致：
+    `outstanding_uncredited` 由增量计数器维护——工作量不随其他进程的
+    批次或已结束批次增长，也不逐批重数本进程在途批次；同一个未入账
+    样本出现在几个在途批里就计几份额度。任一相关批入账或整批退回后，
+    这里立即反映最新余量。
+    """
+    return store.get_capacity(step_id, process_id)
 
 
 @app.post(
